@@ -275,29 +275,59 @@
         report();
         sendResponse(snapshot());
       } else if (msg?.type === 'wedshot:hidefixed') {
-        // 擷取時隱藏浮動元件:fixed 一律隱藏;sticky 在頁面已捲動時隱藏
+        // 擷取時隱藏浮動元件:fixed 一律隱藏;sticky 在頁面已捲動時隱藏。
+        // 單趟 TreeWalker 只讀不寫、最後才一次寫:讀寫交錯會讓每次 getComputedStyle
+        // 都重算整棵樣式樹(實測 ASUS 產品頁 0.3–1.3 秒 → 0.05–0.2 秒);
+        // display:none 子樹整棵跳過(裡面的 fixed 本來就看不到)、SVG 內部元素跳過
         hiddenEls = [];
         const scrolled = window.scrollY > 0 || window.scrollX > 0;
-        for (const el of Array.from(
-          document.querySelectorAll<HTMLElement>('body *'),
-        )) {
-          const cs = getComputedStyle(el);
-          if (
-            cs.position === 'fixed' ||
-            (cs.position === 'sticky' && scrolled)
-          ) {
-            if (cs.visibility !== 'hidden') {
-              hiddenEls.push({ el, vis: el.style.visibility });
-              el.style.visibility = 'hidden';
-            }
-          }
+        const found: HTMLElement[] = [];
+        if (document.body) {
+          const walker = document.createTreeWalker(
+            document.body,
+            NodeFilter.SHOW_ELEMENT,
+            {
+              acceptNode(n) {
+                const el = n as Element;
+                if (el instanceof SVGElement && el.ownerSVGElement) {
+                  return NodeFilter.FILTER_REJECT;
+                }
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none') return NodeFilter.FILTER_REJECT;
+                const pos = cs.position;
+                if (
+                  (pos === 'fixed' || (pos === 'sticky' && scrolled)) &&
+                  cs.visibility !== 'hidden'
+                ) {
+                  return NodeFilter.FILTER_ACCEPT;
+                }
+                return NodeFilter.FILTER_SKIP;
+              },
+            },
+          );
+          let n: Node | null;
+          while ((n = walker.nextNode())) found.push(n as HTMLElement);
         }
+        for (const el of found) {
+          hiddenEls.push({ el, vis: el.style.visibility });
+          el.style.visibility = 'hidden';
+        }
+        // 等兩個影格再回覆:隱藏後的畫面已送出合成,工具頁拿到回覆就能截圖,
+        // 不必再固定等 120ms。框架被節流時 rAF 可能不來,300ms 後照樣回覆。
         // 一併回報最新捲軸尺寸:擷取範圍要排除捲軸那一條
-        sendResponse({
-          ok: true,
-          hidden: hiddenEls.length,
-          ...scrollbarSize(),
-        });
+        let replied = false;
+        const reply = (): void => {
+          if (replied) return;
+          replied = true;
+          sendResponse({
+            ok: true,
+            hidden: hiddenEls.length,
+            ...scrollbarSize(),
+          });
+        };
+        requestAnimationFrame(() => requestAnimationFrame(reply));
+        window.setTimeout(reply, 300);
+        return true;
       } else if (msg?.type === 'wedshot:showfixed') {
         for (const h of hiddenEls) h.el.style.visibility = h.vis;
         hiddenEls = [];

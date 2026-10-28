@@ -117,6 +117,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => window.setTimeout(r, ms));
 }
 
+/** 等 n 個影格(版面改完後,等畫面真的送出合成) */
+function nextFrames(n: number): Promise<void> {
+  return new Promise((r) => {
+    const step = (): void => {
+      if (--n <= 0) r();
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
 let msgTimer: number | undefined;
 function setMsg(text: string, isErr = false): void {
   stMsg.textContent = text;
@@ -654,10 +665,22 @@ function dbgCommand<T>(
   });
 }
 
+// ---- 效能紀錄(?devhook=1 時由 __wedshot.perf() 讀取):每次擷取各階段毫秒 ----
+const perfLog: Record<string, number>[] = [];
+let perfCur: Record<string, number> = {};
+let perfT = 0;
+function perfMark(name: string): void {
+  const now = performance.now();
+  perfCur[name] = Math.round(now - perfT);
+  perfT = now;
+}
+
 /** 擷取目前預覽畫面上的框選範圍(版面座標),輸出 1:1 */
 async function debuggerCapture(rect: Rect): Promise<string | null> {
   if (panelTabId === null) return null;
 
+  perfCur = {};
+  perfT = performance.now();
   const dbg = await ensureDbgAttached();
   captureFullActive = true;
   let emulated = false;
@@ -669,6 +692,7 @@ async function debuggerCapture(rect: Rect): Promise<string | null> {
       type: 'wedshot:hidefixed',
     });
     hidFixed = !!hid?.ok;
+    perfMark('hidefixed');
     applyFrameState(hid);
 
     // 以最新的捲軸尺寸夾住取像範圍 → 輸出不含頁面捲軸
@@ -723,11 +747,12 @@ async function debuggerCapture(rect: Rect): Promise<string | null> {
           mobile: false,
         });
         emulated = true;
-        await sleep(300);
-        sr = stage.getBoundingClientRect();
-      } else {
-        await sleep(120); // 等重繪(隱藏浮動元件 / 切到 100%)
       }
+      // 等兩個影格,釘住 100% / 擴大視埠後的畫面才真的合成出來
+      // (取代原本固定等 120 / 300ms;實測逐像素一致)
+      await nextFrames(2);
+      if (emulated) sr = stage.getBoundingClientRect();
+      perfMark('settle');
 
       const px = sr.left + window.scrollX;
       const py = sr.top + window.scrollY;
@@ -746,6 +771,7 @@ async function debuggerCapture(rect: Rect): Promise<string | null> {
           fromSurface: true,
         },
       );
+      perfMark('screenshot');
       return res?.data ? `data:image/png;base64,${res.data}` : null;
     } finally {
       stage.style.cssText = saved;
@@ -773,6 +799,7 @@ async function addCapture(rect: Rect): Promise<void> {
   capturing = true;
   try {
     setMsg(t('capturing'));
+    const t0 = performance.now();
     const dataUrl = await debuggerCapture(rect);
     if (!dataUrl) throw new Error(t('errNoImage'));
     const img = await loadImage(dataUrl);
@@ -784,6 +811,10 @@ async function addCapture(rect: Rect): Promise<void> {
     };
     items.push(item);
     renderTray();
+    perfCur['total'] = Math.round(performance.now() - t0);
+    perfCur['id'] = item.id;
+    perfCur['kb'] = Math.round((dataUrl.length * 3) / 4 / 1024);
+    perfLog.push(perfCur);
     setMsg(t('captured', item.id, img.naturalWidth, img.naturalHeight));
   } catch (e) {
     const m = e instanceof Error ? e.message : String(e);
@@ -1305,6 +1336,10 @@ async function init(): Promise<void> {
         await sleep(800);
         return debuggerCapture({ x: 0, y: 0, w: stageW, h: stageH });
       },
+      perf: () => perfLog,
+      addCapture: (r: Rect) => addCapture(r),
+      scrollTo: (y: number) =>
+        sendToFrame({ type: 'wedshot:scrollto', x: 0, y }),
       info: () => ({
         zoom,
         dpr: window.devicePixelRatio,

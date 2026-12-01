@@ -1,6 +1,6 @@
 {
   "name": "wed-shot",
-  "version": "1.2.0",
+  "version": "1.0.2",
   "private": true,
   "description": "DevTools 版面配置的網頁區域截圖暫存工具 (Chrome MV3 / TypeScript)",
   "type": "module",

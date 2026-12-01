@@ -1,6 +1,6 @@
 # Chrome Web Store 上架資料
 
-上傳檔:`release/wed-shot-1.2.0.zip`(`npm run pack` 產生)
+上傳檔:`release/wed-shot-1.0.2.zip`(`npm run pack` 產生)
 素材:`release/store/` —— `screenshot-en.png`、`screenshot-zh_TW.png`(1280×800)、
 `promo-440x280.png`(小型宣傳圖)、`icon-128.png`
 

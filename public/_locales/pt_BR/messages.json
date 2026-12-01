@@ -68,6 +68,9 @@
   "captured": {
     "message": "#{0} capturado ({1}×{2})"
   },
+  "capturedUnverified": {
+    "message": "#{0} capturado ({1}×{2}) — a página estava ocupada e a imagem não pôde ser confirmada; pode estar borrada"
+  },
   "captureFailed": {
     "message": "Falha na captura: {0}"
   },

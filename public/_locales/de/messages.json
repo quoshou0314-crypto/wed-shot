@@ -68,6 +68,9 @@
   "captured": {
     "message": "#{0} aufgenommen ({1}×{2})"
   },
+  "capturedUnverified": {
+    "message": "#{0} aufgenommen ({1}×{2}) – die Seite war ausgelastet, das Bild konnte nicht bestätigt werden und ist eventuell unscharf"
+  },
   "captureFailed": {
     "message": "Aufnahme fehlgeschlagen: {0}"
   },

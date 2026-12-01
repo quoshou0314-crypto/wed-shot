@@ -68,6 +68,9 @@
   "captured": {
     "message": "Captured #{0} ({1}×{2})"
   },
+  "capturedUnverified": {
+    "message": "Captured #{0} ({1}×{2}) — the page was busy and the frame could not be confirmed; it may be blurry"
+  },
   "captureFailed": {
     "message": "Capture failed: {0}"
   },

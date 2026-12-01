@@ -68,6 +68,9 @@
   "captured": {
     "message": "已擷取 #{0}({1}×{2})"
   },
+  "capturedUnverified": {
+    "message": "已擷取 #{0}({1}×{2})— 網頁忙碌,未能確認畫面已更新,可能不清晰"
+  },
   "captureFailed": {
     "message": "截圖失敗:{0}"
   },

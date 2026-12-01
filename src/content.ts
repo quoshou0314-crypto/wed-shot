@@ -8,6 +8,88 @@
   let active = false;
   let hiddenEls: { el: HTMLElement; vis: string }[] = [];
 
+  // ---- 擷取信標:讓工具頁「量」到這個框架的畫面已經以 100% 合成 ----
+  // 工具頁把畫面切到 100% 後,這個跨程序框架要自己重新點陣化、送出新畫面,
+  // 時間長短看網頁有多忙,工具頁無從得知(等影格、等毫秒都是猜)。
+  // 改成在畫面裡放一小塊 1px 黑白圖樣:工具頁只截這一小塊,讀到「純黑純白、
+  // 圖樣正確」= 這個框架的 100% 畫面(連同同一次寫入的浮動元件隱藏)已經上螢幕;
+  // 還是舊的縮放畫面時,1px 細線會被重新取樣成灰階,讀不到。
+  // 圖樣(CSS px,外圍 2px 白邊):上半 3 條 1px 黑直線、下半 1 條 3px 黑塊
+  //   → 逐列的色段數 = 7 / 3,頁面內容幾乎不可能剛好長這樣(用來確認信標已移除)
+  const BEACON_W = 10;
+  const BEACON_H = 8;
+  let beaconEl: HTMLElement | null = null;
+
+  function removeBeacon(): void {
+    beaconEl?.remove();
+    beaconEl = null;
+  }
+
+  /** 把信標放在 (bx, by) 的左上方(右下角貼齊該點),回傳實際位置 */
+  function placeBeacon(
+    bx: number,
+    by: number,
+  ): { x: number; y: number } | null {
+    removeBeacon();
+    const de = document.documentElement;
+    if (!de) return null;
+    const fit = (v: number, max: number): number =>
+      Math.min(Math.max(Math.floor(v), 0), Math.max(max, 0));
+    const x = fit(bx - BEACON_W, de.clientWidth - BEACON_W);
+    const y = fit(by - BEACON_H, de.clientHeight - BEACON_H);
+    const box = (
+      tag: string,
+      css: Record<string, string>,
+    ): HTMLElement => {
+      const el = document.createElement(tag);
+      // 行內 !important:蓋過網頁任何樣式(含 * { … !important })
+      el.style.setProperty('all', 'initial', 'important');
+      for (const [k, v] of Object.entries(css)) {
+        el.style.setProperty(k, v, 'important');
+      }
+      return el;
+    };
+    const root = box('wedshot-beacon', {
+      display: 'block',
+      position: 'fixed',
+      left: `${x}px`,
+      top: `${y}px`,
+      width: `${BEACON_W}px`,
+      height: `${BEACON_H}px`,
+      overflow: 'hidden',
+      background: '#fff',
+      'z-index': '2147483647',
+      'pointer-events': 'none',
+    });
+    const bar = (l: number, t: number, w: number, h: number): void => {
+      root.appendChild(
+        box('wedshot-bar', {
+          display: 'block',
+          position: 'absolute',
+          left: `${l}px`,
+          top: `${t}px`,
+          width: `${w}px`,
+          height: `${h}px`,
+          background: '#000',
+        }),
+      );
+    };
+    bar(2, 2, 1, 2);
+    bar(4, 2, 1, 2);
+    bar(6, 2, 1, 2);
+    bar(2, 4, 3, 2);
+    de.appendChild(root);
+    try {
+      // 進 top layer:蓋過網頁的 modal <dialog> / popover(它們在 z-index 之上)
+      root.setAttribute('popover', 'manual');
+      root.showPopover();
+    } catch {
+      /* 不支援 popover 時維持 z-index 最上層 */
+    }
+    beaconEl = root;
+    return { x, y };
+  }
+
   function docSize(): { docW: number; docH: number } {
     const de = document.documentElement;
     const body = document.body;
@@ -249,6 +331,8 @@
         dy?: number;
         x?: number;
         y?: number;
+        bx?: number;
+        by?: number;
         on?: boolean;
       },
       _sender,
@@ -312,23 +396,24 @@
           hiddenEls.push({ el, vis: el.style.visibility });
           el.style.visibility = 'hidden';
         }
-        // 等兩個影格再回覆:隱藏後的畫面已送出合成,工具頁拿到回覆就能截圖,
-        // 不必再固定等 120ms。框架被節流時 rAF 可能不來,300ms 後照樣回覆。
+        // 信標與隱藏在同一次寫入 → 同一個影格上螢幕:工具頁讀到信標,
+        // 就代表隱藏後的畫面也已合成。不等影格、不等毫秒,寫完立刻回覆。
         // 一併回報最新捲軸尺寸:擷取範圍要排除捲軸那一條
-        let replied = false;
-        const reply = (): void => {
-          if (replied) return;
-          replied = true;
-          sendResponse({
-            ok: true,
-            hidden: hiddenEls.length,
-            ...scrollbarSize(),
-          });
-        };
-        requestAnimationFrame(() => requestAnimationFrame(reply));
-        window.setTimeout(reply, 300);
-        return true;
+        const beacon =
+          typeof msg.bx === 'number' && typeof msg.by === 'number'
+            ? placeBeacon(msg.bx, msg.by)
+            : null;
+        sendResponse({
+          ok: true,
+          hidden: hiddenEls.length,
+          beacon,
+          ...scrollbarSize(),
+        });
+      } else if (msg?.type === 'wedshot:beaconoff') {
+        removeBeacon();
+        sendResponse({ ok: true });
       } else if (msg?.type === 'wedshot:showfixed') {
+        removeBeacon();
         for (const h of hiddenEls) h.el.style.visibility = h.vis;
         hiddenEls = [];
         sendResponse({ ok: true });

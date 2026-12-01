@@ -675,8 +675,90 @@ function perfMark(name: string): void {
   perfT = now;
 }
 
+// ---- 擷取信標(閉環):量到「100% 的畫面已經合成」才拍,不猜時間 ----
+// 內嵌網頁是跨程序框架(OOPIF),只以畫面上的顯示尺寸點陣化。擷取瞬間把畫面
+// 切成 100% 後,它要自己重新點陣化、送出新畫面;在那之前,瀏覽器先把舊的
+// 縮小畫面拉伸墊檔 —— 這時候拍就是「模糊 + 稍微變形」。網頁越忙等越久,
+// 等影格或等固定毫秒都只是猜。
+// 內容腳本在畫面裡放一小塊 1px 黑白圖樣(與浮動元件的隱藏同一次寫入),
+// 這裡只截那一小塊來讀:全部純黑純白、逐列色段數 = 7 → 3,才算新畫面已上螢幕
+// (舊畫面被拉伸時,1px 細線一定被取樣成灰階)。讀到後移除信標、
+// 讀到它消失,才拍正式那一張。
+const BEACON_INSET = 1; // 只讀信標內縮 1px 的範圍(信標外圍留了 2px 白邊,座標取整差 1px 也不出界)
+const BEACON_READ_W = 8;
+const BEACON_READ_H = 6;
+const BEACON_SHOW_TIMEOUT = 4000; // 網頁主執行緒卡死時的上限;逾時照拍,但明講未確認
+const BEACON_HIDE_TIMEOUT = 2000;
+
+/** 這一小塊截圖裡是不是完整、清晰的信標圖樣 */
+async function beaconInImage(b64: string): Promise<boolean> {
+  const blob = await (await fetch(`data:image/png;base64,${b64}`)).blob();
+  const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+  const c = new OffscreenCanvas(bmp.width, bmp.height);
+  const ctx = c.getContext('2d')!;
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  const d = ctx.getImageData(0, 0, c.width, c.height).data;
+  // 純黑 = 0、純白 = 1、其餘(灰階 = 被重新取樣過)= -1
+  const cls = (i: number): number => {
+    const r = d[i]!;
+    const g = d[i + 1]!;
+    const b = d[i + 2]!;
+    if (r <= 24 && g <= 24 && b <= 24) return 0;
+    if (r >= 231 && g >= 231 && b >= 231) return 1;
+    return -1;
+  };
+  const kinds: number[] = []; // 逐列的色段數(相同的相鄰列合併)
+  for (let y = 0; y < c.height; y++) {
+    let prev = -2;
+    let runs = 0;
+    for (let x = 0; x < c.width; x++) {
+      const v = cls((y * c.width + x) * 4);
+      if (v < 0) return false;
+      if (v !== prev) {
+        runs++;
+        prev = v;
+      }
+    }
+    if (kinds[kinds.length - 1] !== runs) kinds.push(runs);
+  }
+  // 頭尾的整列白邊(色段數 1)不算;不分黑白極性(網頁可能整頁反相)
+  while (kinds[0] === 1) kinds.shift();
+  while (kinds[kinds.length - 1] === 1) kinds.pop();
+  return kinds.length === 2 && kinds[0] === 7 && kinds[1] === 3;
+}
+
+/**
+ * 反覆只截信標那一小塊,直到它「出現且清晰」(want = true)或「消失」(false)。
+ * 每次截圖本身就會等到下一個合成影格,不必另外睡。
+ */
+async function waitBeacon(
+  dbg: chrome.debugger.Debuggee,
+  clip: { x: number; y: number; width: number; height: number },
+  want: boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    const res = await dbgCommand<{ data?: string }>(
+      dbg,
+      'Page.captureScreenshot',
+      { format: 'png', clip: { ...clip, scale: 1 }, fromSurface: true },
+    );
+    perfCur['polls'] = (perfCur['polls'] ?? 0) + 1;
+    if (res?.data && (await beaconInImage(res.data)) === want) return true;
+    if (performance.now() >= deadline) return false;
+  }
+}
+
+interface Shot {
+  dataUrl: string;
+  /** 放了信標卻一直讀不到(網頁卡住)就逾時照拍的:畫面可能還是舊的,不保證清晰 */
+  timedOut: boolean;
+}
+
 /** 擷取目前預覽畫面上的框選範圍(版面座標),輸出 1:1 */
-async function debuggerCapture(rect: Rect): Promise<string | null> {
+async function debuggerCapture(rect: Rect): Promise<Shot | null> {
   if (panelTabId === null) return null;
 
   perfCur = {};
@@ -686,20 +768,31 @@ async function debuggerCapture(rect: Rect): Promise<string | null> {
   let emulated = false;
   let hidFixed = false;
   try {
-    // 隱藏內嵌頁的浮動元件(fixed / 捲動後的 sticky),只留內容本身;
-    // 回應順便帶回最新的捲軸尺寸(捲軸可能載入後才出現/消失)
-    const hid = await sendToFrame<{ ok?: boolean } & Partial<FrameState>>({
-      type: 'wedshot:hidefixed',
-    });
-    hidFixed = !!hid?.ok;
-    perfMark('hidefixed');
-    applyFrameState(hid);
-
-    // 以最新的捲軸尺寸夾住取像範圍 → 輸出不含頁面捲軸
+    // 取像範圍夾在可擷取範圍內(畫面已另外加上捲軸寬高,捲軸在這個範圍之外)
     const x0 = clampX(rect.x);
     const y0 = clampY(rect.y);
     const w = Math.max(1, Math.min(rect.w, shotW() - x0));
     const h = Math.max(1, Math.min(rect.h, shotH() - y0));
+
+    // 隱藏內嵌頁的浮動元件(fixed / 捲動後的 sticky),只留內容本身,
+    // 同一次寫入放上信標(貼在取像範圍的右下角:視窗外才露出來的區域最晚點陣化,
+    // 那裡清晰了,整個範圍就都清晰了);
+    // 回應順便帶回最新的捲軸尺寸(捲軸可能載入後才出現/消失)
+    //
+    // 信標只在 1 CSS px = 1 裝置像素時量得到:系統顯示縮放(125%…)或分頁縮放
+    // 不是 100% 時,Chrome 會把截圖重新取樣回 CSS 尺寸,1px 細線永遠是灰的
+    // (實測:視埠模擬的像素比也傳不進 OOPIF,無法壓回 1)→ 那時不放信標,只能等
+    const measurable = Math.abs(window.devicePixelRatio - 1) < 0.001;
+    const hid = await sendToFrame<
+      { ok?: boolean; beacon?: { x: number; y: number } | null } &
+        Partial<FrameState>
+    >({
+      type: 'wedshot:hidefixed',
+      ...(measurable ? { bx: x0 + w, by: y0 + h } : {}),
+    });
+    hidFixed = !!hid?.ok;
+    perfMark('hidefixed');
+    applyFrameState(hid);
 
     // 一律以 100% 拍:內嵌網頁(跨程序 OOPIF)只以畫面上的顯示尺寸點陣化,
     // clip.scale 只是把那張點陣放大/縮小 → 縮小顯示時糊、放大顯示時重新取樣變軟。
@@ -748,14 +841,37 @@ async function debuggerCapture(rect: Rect): Promise<string | null> {
         });
         emulated = true;
       }
-      // 等兩個影格,釘住 100% / 擴大視埠後的畫面才真的合成出來
-      // (取代原本固定等 120 / 300ms;實測逐像素一致)
-      await nextFrames(2);
       if (emulated) sr = stage.getBoundingClientRect();
-      perfMark('settle');
-
       const px = sr.left + window.scrollX;
       const py = sr.top + window.scrollY;
+
+      // 量到信標才拍:釘住 100% / 擴大視埠 / 隱藏浮動元件後的畫面真的合成出來了
+      let verified = false; // 量到信標才拍的
+      let timedOut = false; // 有信標卻等不到(網頁卡住)
+      const beacon = hid?.beacon;
+      if (beacon) {
+        const tile = {
+          x: px + beacon.x + BEACON_INSET,
+          y: py + beacon.y + BEACON_INSET,
+          width: BEACON_READ_W,
+          height: BEACON_READ_H,
+        };
+        verified = await waitBeacon(dbg, tile, true, BEACON_SHOW_TIMEOUT);
+        perfMark('beaconOn');
+        await sendToFrame({ type: 'wedshot:beaconoff' });
+        if (!(await waitBeacon(dbg, tile, false, BEACON_HIDE_TIMEOUT))) {
+          verified = false;
+        }
+        timedOut = !verified;
+        perfMark('beaconOff');
+      } else {
+        // 沒有信標可量(像素比不是 1,或內容腳本不在):只能等。
+        // 實測忙碌頁(主執行緒每次卡 120ms)等兩個影格 15 張糊 13 張、等 300ms 0 張
+        await nextFrames(2);
+        await sleep(300);
+        perfMark('settle');
+      }
+
       const res = await dbgCommand<{ data?: string }>(
         dbg,
         'Page.captureScreenshot',
@@ -772,7 +888,10 @@ async function debuggerCapture(rect: Rect): Promise<string | null> {
         },
       );
       perfMark('screenshot');
-      return res?.data ? `data:image/png;base64,${res.data}` : null;
+      perfCur['verified'] = verified ? 1 : 0;
+      return res?.data
+        ? { dataUrl: `data:image/png;base64,${res.data}`, timedOut }
+        : null;
     } finally {
       stage.style.cssText = saved;
     }
@@ -800,8 +919,9 @@ async function addCapture(rect: Rect): Promise<void> {
   try {
     setMsg(t('capturing'));
     const t0 = performance.now();
-    const dataUrl = await debuggerCapture(rect);
-    if (!dataUrl) throw new Error(t('errNoImage'));
+    const shot = await debuggerCapture(rect);
+    if (!shot) throw new Error(t('errNoImage'));
+    const { dataUrl, timedOut } = shot;
     const img = await loadImage(dataUrl);
     const item: TrayItem = {
       id: nextId++,
@@ -815,7 +935,16 @@ async function addCapture(rect: Rect): Promise<void> {
     perfCur['id'] = item.id;
     perfCur['kb'] = Math.round((dataUrl.length * 3) / 4 / 1024);
     perfLog.push(perfCur);
-    setMsg(t('captured', item.id, img.naturalWidth, img.naturalHeight));
+    // 等不到信標就拍的(網頁卡住):明講,不假裝一定清晰
+    setMsg(
+      t(
+        timedOut ? 'capturedUnverified' : 'captured',
+        item.id,
+        img.naturalWidth,
+        img.naturalHeight,
+      ),
+      timedOut,
+    );
   } catch (e) {
     const m = e instanceof Error ? e.message : String(e);
     setMsg(
@@ -1272,7 +1401,7 @@ async function runAutoTest(): Promise<void> {
   let topRes = '';
   try {
     const d = await debuggerCapture(rect);
-    topRes = d ? `ok ${await inkStats(d)}` : 'null';
+    topRes = d ? `ok ${await inkStats(d.dataUrl)}` : 'null';
   } catch (e) {
     topRes = `err:${e instanceof Error ? e.message : e}`;
   }
@@ -1284,7 +1413,7 @@ async function runAutoTest(): Promise<void> {
     await sendToFrame({ type: 'wedshot:scrollto', x: 0, y: 3000 });
     await sleep(1000);
     const d = await debuggerCapture(rect);
-    deepRes = d ? `ok ${await inkStats(d)}` : 'null';
+    deepRes = d ? `ok ${await inkStats(d.dataUrl)}` : 'null';
     await sendToFrame({ type: 'wedshot:scrollto', x: 0, y: 0 });
   } catch (e) {
     deepRes = `err:${e instanceof Error ? e.message : e}`;
@@ -1334,7 +1463,14 @@ async function init(): Promise<void> {
         }
         applyStageSize();
         await sleep(800);
-        return debuggerCapture({ x: 0, y: 0, w: stageW, h: stageH });
+        const shot = await debuggerCapture({
+          x: 0,
+          y: 0,
+          w: stageW,
+          h: stageH,
+        });
+        if (shot) perfLog.push(perfCur);
+        return shot?.dataUrl ?? null;
       },
       perf: () => perfLog,
       addCapture: (r: Rect) => addCapture(r),

@@ -52,16 +52,18 @@
 ```
 放開框選(版面座標 rect)
   → ensureDbgAttached()           附加自身分頁(常駐,不重複附加)
+  → rect 夾進 shotW/shotH          扣掉內嵌頁捲軸 → 成像不含捲軸
   → wedshot:hidefixed             隱藏 fixed(+已捲動時的 sticky):
                                   TreeWalker 單趟只讀、最後一次寫;
-                                  等兩個影格(畫面已合成)才回應,帶回最新捲軸尺寸
-  → rect 夾進 shotW/shotH          扣掉內嵌頁捲軸 → 成像不含捲軸
+                                  同一次寫入在取像範圍右下角放上「信標」
+                                  (10×8px 的 1px 黑白圖樣),立刻回應,帶回最新捲軸尺寸
   → 釘住畫面(縮放 ≠ 100% 或框選超出視窗時)
       .stage → position: fixed 左上角、最上層、transform: none
       ← OOPIF 只以顯示尺寸點陣化,必須真的以 100% 顯示才清晰(見決策 9)
   → 仍超出視窗時                  setDeviceMetricsOverride 暫時擴大視埠
-  → 等兩個影格                    釘住 / 擴大視埠後的畫面真的合成出來
-                                  (取代固定等 120 / 300ms,見決策 12)
+  → 量信標(閉環,見決策 13)     反覆只截信標那 8×6px:讀到純黑純白、圖樣正確
+                                  = 框架的 100% 畫面(含浮動元件已隱藏)真的上螢幕了
+  → wedshot:beaconoff             移除信標,再量到它消失
   → Page.captureScreenshot
       clip = stage 螢幕位置 + rect(頁面 CSS px),scale = 1
   → 還原 .stage 樣式、清除視埠模擬
@@ -105,7 +107,8 @@
 | `wedshot:dragstart/move/end/cancel` | frame → panel | Ctrl+拖曳座標轉發 |
 | `wedshot:zoomstep` | frame → panel | Ctrl+滾輪縮放 |
 | `wedshot:cross` | panel → frame | Ctrl 十字游標切換 |
-| `wedshot:hidefixed` / `showfixed` | panel → frame | 擷取時隱藏/還原浮動元件(hidefixed 回應含捲軸尺寸) |
+| `wedshot:hidefixed` / `showfixed` | panel → frame | 擷取時隱藏/還原浮動元件;hidefixed 帶 `bx, by` 時同時放信標,回應含信標位置與捲軸尺寸 |
+| `wedshot:beaconoff` | panel → frame | 移除信標(量到清晰之後、正式截圖之前) |
 | `wedshot:info` | panel → frame | 索取捲動快照 |
 
 內容腳本注入所有 http(s) 框架(`all_frames`),但只在
